@@ -1,0 +1,72 @@
+name: Build CODICE Slice Chase
+
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  FFGL_COMMIT: 5b6e07840277df9ec35a228b9eb067636316350f
+
+jobs:
+  validate-shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GLSL validator
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools
+      - name: Extract shaders from the plugin source
+        run: |
+          python3 - <<'EOF'
+          import re
+          src = open('src/SliceChase.cpp', encoding='utf-8').read()
+          for name, ext in (('_vertexShaderCode', 'vert'), ('_fragmentShaderCode', 'frag')):
+              m = re.search(name + r'\[\] = R"\((.*?)\)";', src, re.S)
+              if not m:
+                  raise SystemExit('shader ' + name + ' not found')
+              open('shader.' + ext, 'w').write(m.group(1))
+          EOF
+      - name: Validate shaders
+        run: |
+          glslangValidator shader.vert
+          glslangValidator shader.frag
+
+  build-windows:
+    needs: validate-shader
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get Resolume FFGL SDK
+        shell: pwsh
+        run: |
+          git clone https://github.com/resolume/ffgl.git ffgl
+          git -C ffgl checkout $env:FFGL_COMMIT
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Put the plugin into the SDK effect project
+        shell: pwsh
+        run: |
+          Copy-Item src/SliceChase.cpp ffgl/source/plugins/AddSubtract/AddSubtract.cpp -Force
+          Set-Content -Path ffgl/source/plugins/AddSubtract/AddSubtract.h -Value "#pragma once"
+
+      - name: Build (Release x64)
+        shell: pwsh
+        run: >
+          msbuild ffgl/build/windows/AddSubtract.vcxproj /m /v:minimal
+          /p:Configuration=Release /p:Platform=x64
+          /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0
+
+      - name: Collect DLL
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          $dll = Get-ChildItem ffgl/binaries -Recurse -Filter AddSubtract.dll | Select-Object -First 1
+          if (-not $dll) { Get-ChildItem ffgl/binaries -Recurse | Select-Object FullName; throw "DLL not found" }
+          Copy-Item $dll.FullName out/CODICE_SliceChase.dll
+          Get-Item out/CODICE_SliceChase.dll | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CODICE_SliceChase
+          path: out/CODICE_SliceChase.dll
