@@ -1,4 +1,4 @@
-name: Build CODICE Slice Chase
+name: Build CODICE plugins
 
 on:
   push:
@@ -8,30 +8,35 @@ env:
   FFGL_COMMIT: 5b6e07840277df9ec35a228b9eb067636316350f
 
 jobs:
-  validate-shader:
+  validate-shaders:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install GLSL validator
         run: sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools
-      - name: Extract shaders from the plugin source
+      - name: Extract and validate shaders
         run: |
           python3 - <<'EOF'
-          import re
-          src = open('src/SliceChase.cpp', encoding='utf-8').read()
-          for name, ext in (('_vertexShaderCode', 'vert'), ('_fragmentShaderCode', 'frag')):
-              m = re.search(name + r'\[\] = R"\((.*?)\)";', src, re.S)
-              if not m:
-                  raise SystemExit('shader ' + name + ' not found')
-              open('shader.' + ext, 'w').write(m.group(1))
+          import re, glob, subprocess, sys
+          bad = False
+          for path in glob.glob('src/*.cpp'):
+              src = open(path, encoding='utf-8').read()
+              for name, ext in (('_vertexShaderCode', 'vert'), ('_fragmentShaderCode', 'frag')):
+                  m = re.search(name + r'\[\] = R"\((.*?)\)";', src, re.S)
+                  if not m:
+                      continue
+                  out = path.replace('/', '_') + '.' + ext
+                  open(out, 'w').write(m.group(1))
+                  r = subprocess.run(['glslangValidator', out], capture_output=True, text=True)
+                  print(path, ext, 'OK' if r.returncode == 0 else 'ERROR')
+                  if r.returncode != 0:
+                      print(r.stdout, r.stderr)
+                      bad = True
+          sys.exit(1 if bad else 0)
           EOF
-      - name: Validate shaders
-        run: |
-          glslangValidator shader.vert
-          glslangValidator shader.frag
 
   build-windows:
-    needs: validate-shader
+    needs: validate-shaders
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,29 +49,34 @@ jobs:
 
       - uses: microsoft/setup-msbuild@v2
 
-      - name: Put the plugin into the SDK effect project
+      - name: Build all plugins (Release x64)
         shell: pwsh
         run: |
-          Copy-Item src/SliceChase.cpp ffgl/source/plugins/AddSubtract/AddSubtract.cpp -Force
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force out | Out-Null
           Set-Content -Path ffgl/source/plugins/AddSubtract/AddSubtract.h -Value "#pragma once"
 
-      - name: Build (Release x64)
-        shell: pwsh
-        run: >
-          msbuild ffgl/build/windows/AddSubtract.vcxproj /m /v:minimal
-          /p:Configuration=Release /p:Platform=x64
-          /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0
+          function Build-Plugin([string]$src, [string]$define, [string]$dllName) {
+            if (-not (Test-Path $src)) { Write-Host "skip $src (not in repo)"; return }
+            $code = Get-Content $src -Raw
+            if ($define) { $code = "#define $define 1`r`n" + $code }
+            Set-Content -Path ffgl/source/plugins/AddSubtract/AddSubtract.cpp -Value $code -NoNewline
+            msbuild ffgl/build/windows/AddSubtract.vcxproj /m /v:minimal `
+              /p:Configuration=Release /p:Platform=x64 `
+              /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0
+            if ($LASTEXITCODE -ne 0) { throw "build failed: $dllName" }
+            $dll = Get-ChildItem ffgl/binaries -Recurse -Filter AddSubtract.dll | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $dll) { throw "DLL not found for $dllName" }
+            Copy-Item $dll.FullName "out/$dllName" -Force
+            Write-Host "built $dllName"
+          }
 
-      - name: Collect DLL
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force out | Out-Null
-          $dll = Get-ChildItem ffgl/binaries -Recurse -Filter AddSubtract.dll | Select-Object -First 1
-          if (-not $dll) { Get-ChildItem ffgl/binaries -Recurse | Select-Object FullName; throw "DLL not found" }
-          Copy-Item $dll.FullName out/CODICE_SliceChase.dll
-          Get-Item out/CODICE_SliceChase.dll | Select-Object Name, Length
+          Build-Plugin "src/SliceChase.cpp" ""                        "CODICE_SliceChase.dll"
+          Build-Plugin "src/Countdown.cpp"  "CODICE_COUNTDOWN_SOURCE" "CODICE_Countdown.dll"
+          Build-Plugin "src/Countdown.cpp"  ""                        "CODICE_Countdown_FX.dll"
+          Get-ChildItem out | Select-Object Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
-          name: CODICE_SliceChase
-          path: out/CODICE_SliceChase.dll
+          name: CODICE_Plugins
+          path: out/*.dll
