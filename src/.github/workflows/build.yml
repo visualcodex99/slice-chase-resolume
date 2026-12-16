@@ -1,0 +1,56 @@
+name: Build CODICE Photo Carousel
+
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  FFGL_COMMIT: 5b6e07840277df9ec35a228b9eb067636316350f
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get Resolume FFGL SDK
+        shell: pwsh
+        run: |
+          git clone https://github.com/resolume/ffgl.git ffgl
+          git -C ffgl checkout $env:FFGL_COMMIT
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build plugin (Release x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force out | Out-Null
+          $dst = 'ffgl/source/plugins/AddSubtract'
+          Set-Content -Path "$dst/AddSubtract.h" -Value '#pragma once'
+          Copy-Item src/PhotoCarousel.cpp "$dst/AddSubtract.cpp" -Force
+          Copy-Item third_party/stb_image.h "$dst/stb_image.h" -Force
+          msbuild ffgl/build/windows/AddSubtract.vcxproj /m /v:minimal `
+            /p:Configuration=Release /p:Platform=x64 `
+            /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0
+          if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+          $dll = Get-ChildItem ffgl/binaries -Recurse -Filter AddSubtract.dll | Select-Object -First 1
+          if (-not $dll) { throw 'DLL not found' }
+          Copy-Item $dll.FullName out/CODICE_PhotoCarousel.dll -Force
+
+      - name: Check that the DLL loads
+        shell: python
+        run: |
+          import ctypes, os
+          dll = ctypes.CDLL(os.path.abspath('out/CODICE_PhotoCarousel.dll'))
+          f = dll.plugMain
+          f.restype = ctypes.c_uint64
+          f.argtypes = [ctypes.c_uint32, ctypes.c_uint64, ctypes.c_void_p]
+          info = ctypes.string_at(f(0, 0, None), 28)
+          print('id', info[8:12], 'name', info[12:28])
+          assert info[8:12] == b'CVPC'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CODICE_PhotoCarousel
+          path: out/*.dll
